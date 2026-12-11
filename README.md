@@ -8,8 +8,9 @@ Fabric Northwind Orchestration demonstrates how to build, operate, monitor, vers
 
 The solution:
 
-- ingests eight Northwind source tables from a public OData service;
-- loads the source data into Microsoft Fabric Warehouse;
+- ingests eight Northwind source tables from a public OData service using a PySpark Notebook;
+- isolates ingestion into Warehouse staging tables before promoting data via an atomic T-SQL transaction;
+- loads the active source tables into Microsoft Fabric Warehouse;
 - rebuilds a curated dimensional model;
 - generates a continuous date dimension;
 - validates dimensional relationships and business rules;
@@ -23,12 +24,12 @@ The project was built with Microsoft Fabric Trial resources. It does not require
 
 ## Business Scenario
 
-A company needs a repeatable and observable process for loading operational sales data into an analytical warehouse.
+A company needs a repeatable, resilient, and observable process for loading operational sales data into an analytical warehouse.
 
 The process must:
 
 - ingest customer, order, product, employee, supplier, category, shipping, and order-line data;
-- prevent duplicate accumulation during repeated full loads;
+- prevent duplicate accumulation and protect active tables against partial loads during repeated full loads;
 - rebuild a dimensional analytical model;
 - preserve a clearly defined fact-table grain;
 - generate a continuous calendar from available source dates;
@@ -45,8 +46,10 @@ The process must:
 ```mermaid
 flowchart LR
     OData["Northwind OData Service"]
-    DF["Dataflow Gen2<br/>df_ingest_northwind"]
-    SOURCE["Fabric Warehouse<br/>dbo source tables"]
+    NB["Notebook (PySpark)<br/>Notebook_1"]
+    STG["Staging Tables<br/>dbo.stg_*"]
+    SWAP["T-SQL Atomic Swap Procedure<br/>dbo.usp_promote_northwind_staging"]
+    SOURCE["Active Tables<br/>dbo.*"]
     MODEL["Dimensional Model<br/>analytics schema"]
     DATE["Continuous Date Dimension<br/>analytics.DimDate"]
     DQ["Data Quality Framework<br/>DataQualityRunLog"]
@@ -56,30 +59,43 @@ flowchart LR
     GIT["GitHub Source Control"]
     DEPLOY["Deployment Pipeline<br/>Development to Test"]
 
-    OData --> DF
+    OData --> NB
     VAR --> PIPE
-    PIPE --> DF
-    DF --> SOURCE
+    PIPE --> NB
+    NB --> STG
+    STG --> SWAP
+    PIPE --> SWAP
+    SWAP --> SOURCE
     SOURCE --> MODEL
     SOURCE --> DATE
     PIPE --> MODEL
     MODEL --> DQ
     DATE --> DQ
     PIPE --> LOG
-    DF -. source control .-> GIT
+    NB -. source control .-> GIT
     PIPE -. source control .-> GIT
     SOURCE -. source control .-> GIT
     VAR -. source control .-> GIT
     GIT --> DEPLOY
 ```
 
+## Why Staging?
+
+In an earlier iteration, active source tables (`dbo.*`) were truncated prior to external ingestion. If the public OData API dropped the connection, timed out, or failed mid-extraction, the active tables could be left empty or only partially populated—breaking downstream analytical queries and dimensional refreshes until the next successful run.
+
+To eliminate this single point of failure, the pipeline now implements a **Staging + Atomic Swap** pattern:
+
+1. **Fault Isolation (`Notebook_1` → `dbo.stg_*`):** The PySpark Notebook extracts all eight OData entities and writes them strictly to dedicated staging tables (`dbo.stg_*`). Any API timeout, network drop, or schema issue fails cleanly inside the staging layer without touching active production tables.
+2. **Pre-Promotion Integrity:** Active `dbo.*` tables remain intact, complete, and queryable throughout the entire extraction phase.
+3. **Transactional Promotion (`dbo.usp_promote_northwind_staging`):** Once extraction succeeds, a T-SQL stored procedure validates the staged payload, truncates the active tables, and promotes the staged records inside a single database transaction. If any error occurs during promotion, the transaction rolls back automatically, preserving the last known good dataset.
+
 ## Microsoft Fabric Components
 
 | Component | Name | Purpose |
 |---|---|---|
-| Dataflow Gen2 | `df_ingest_northwind` | Ingests and prepares eight Northwind OData tables |
-| Warehouse | `NorthwindWarehouse` | Stores source data, dimensional tables, stored procedures, quality results, and pipeline logs |
-| Data Factory Pipeline | `pl_northwind_full_load` | Orchestrates the complete full-load process |
+| Notebook (PySpark) | `Notebook_1` | Python/PySpark script extracting OData and writing to staging tables |
+| Warehouse | `NorthwindWarehouse` | Stores staging tables, active source tables, dimensional tables, stored procedures, quality results, and pipeline logs |
+| Data Factory Pipeline | `pl_northwind_full_load` | Orchestrates Notebook, T-SQL promotion, and validation |
 | Variable Library | `vl_northwind_config` | Stores environment-specific configuration |
 | Task Flow | `Northwind Orchestration Flow` | Documents logical dependencies between Development workspace items |
 | Deployment Pipeline | `Northwind Orchestration Deployment` | Promotes selected changes from Development to Test |
@@ -104,15 +120,15 @@ The following tables are ingested:
 - `Shippers`
 - `Suppliers`
 
-OData navigation columns and unnecessary binary columns are removed before loading.
+OData navigation columns and unnecessary binary columns are removed before loading into the staging layer.
 
 ## Orchestration Flow
 
 The pipeline executes the following success path:
 
 ```text
-Prepare Northwind Full Load
-→ Load Northwind Data
+Ingest Northwind to Staging (Notebook_1)
+→ Promote Staging to Active Layer (dbo.usp_promote_northwind_staging)
 → Refresh Analytical Model
 → Validate Data Quality
 → Log Pipeline Success
@@ -120,12 +136,12 @@ Prepare Northwind Full Load
 
 ### Failure handling
 
-The pipeline implements explicit failure handling for ingestion and analytical-model refresh failures.
+The pipeline implements explicit failure handling for ingestion, staging promotion, and analytical-model refresh failures.
 
-Dataflow failure path:
+Ingestion / promotion failure path:
 
 ```text
-Load Northwind Data
+Ingest Northwind to Staging / Promote Staging
 → Log Pipeline Failure
 → Terminate Pipeline as Failed
 ```
@@ -138,19 +154,20 @@ Refresh Analytical Model
 → Terminate Model Refresh as Failed
 ```
 
-Error information is recorded before the pipeline explicitly terminates with a failed status.
+Error information is recorded before the pipeline explicitly terminates with a failed status, while the staging architecture ensures active `dbo.*` tables remain unaffected if extraction fails.
 
 ## Full-Load Strategy
 
-Dataflow Gen2 uses the `Append` update method.
+The pipeline executes a controlled full-load strategy combining PySpark staging ingestion with an atomic T-SQL promotion:
 
-Before Dataflow Gen2 starts, the pipeline executes:
+1. `Notebook_1` overwrites the eight staging tables (`dbo.stg_*`) with freshly extracted OData records.
+2. Once ingestion completes successfully, `pl_northwind_full_load` executes:
 
 ```text
-dbo.usp_prepare_northwind_full_load
+dbo.usp_promote_northwind_staging
 ```
 
-The procedure truncates all eight source tables:
+3. Inside a single explicit transaction, the procedure validates the staged tables, truncates the eight active source tables, and promotes the staged data into:
 
 ```text
 dbo.Order_Details
@@ -163,27 +180,30 @@ dbo.Shippers
 dbo.Suppliers
 ```
 
-The procedure is executed before ingestion. Repeated successful pipeline runs therefore rebuild the source layer with stable row counts and do not accumulate duplicates.
-
-### Full-load recovery limitation
-
-The active source tables are truncated before the external Dataflow Gen2 load starts.
-
-If ingestion fails after the truncate operation, the source layer may remain empty or partially loaded until the next successful full pipeline execution.
-
-A production-grade implementation should instead:
-
-1. load data into separate staging tables;
-2. validate source completeness;
-3. promote the validated dataset to the active source layer through a controlled swap or equivalent atomic process.
+Repeated successful pipeline runs rebuild the active source layer with stable row counts, do not accumulate duplicates, and never expose partial loads to downstream consumers.
 
 ## Warehouse Design
 
 The project uses two principal Warehouse schemas.
 
-### Source layer
+### Staging & active source layer (`dbo` schema)
 
-The `dbo` schema stores the ingested operational tables:
+The `dbo` schema separates transient ingestion targets from active operational source tables:
+
+Staging tables:
+
+```text
+dbo.stg_Categories
+dbo.stg_Customers
+dbo.stg_Employees
+dbo.stg_Order_Details
+dbo.stg_Orders
+dbo.stg_Products
+dbo.stg_Shippers
+dbo.stg_Suppliers
+```
+
+Active source tables:
 
 ```text
 dbo.Categories
@@ -196,7 +216,7 @@ dbo.Shippers
 dbo.Suppliers
 ```
 
-### Analytical layer
+### Analytical layer (`analytics` schema)
 
 The `analytics` schema stores the dimensional model.
 
@@ -218,7 +238,7 @@ Fact table:
 analytics.FactSales
 ```
 
-The project does not use formal Bronze, Silver, and Gold schemas. The `dbo` and `analytics` separation is intentional and appropriate for this Warehouse-focused orchestration solution.
+The project uses an intentional `dbo` (staging + active source) and `analytics` separation tailored for this Warehouse-focused orchestration solution rather than separate Bronze, Silver, and Gold lakehouse schemas.
 
 ## Dimensional Model
 
@@ -321,7 +341,7 @@ Orders with invalid freight allocation: 0
 
 | Procedure | Purpose |
 |---|---|
-| `dbo.usp_prepare_northwind_full_load` | Truncates the eight source tables before a full reload |
+| `dbo.usp_promote_northwind_staging` | Atomically truncates active tables and promotes validated staging data using a single transaction |
 | `analytics.usp_refresh_analytical_model` | Rebuilds the continuous date dimension, analytical dimensions, and `FactSales` |
 | `dbo.usp_validate_northwind_data_quality` | Executes and records measurable data-quality checks |
 | `dbo.usp_log_northwind_pipeline_success` | Records successful pipeline executions |
@@ -531,7 +551,7 @@ Assigned items:
 ```text
 vl_northwind_config
 → pl_northwind_full_load
-→ df_ingest_northwind
+→ Notebook_1
 → NorthwindWarehouse
 ```
 
@@ -609,8 +629,8 @@ Pipeline run identifier:
 The following activities succeeded:
 
 ```text
-Prepare Northwind Full Load
-Load Northwind Data
+Ingest Northwind to Staging (Notebook_1)
+Promote Staging to Active Layer
 Refresh Analytical Model
 Validate Data Quality
 Log Pipeline Success
@@ -639,7 +659,7 @@ The project uses two complementary lifecycle-management mechanisms.
 The following Microsoft Fabric item definitions are versioned:
 
 ```text
-df_ingest_northwind
+Notebook_1
 NorthwindWarehouse
 pl_northwind_full_load
 vl_northwind_config
@@ -669,7 +689,7 @@ Development → Test
 
 Only reviewed items should be selected for deployment.
 
-Dataflow Gen2 destinations, Warehouse procedure connections, Variable Library values, and other environment-specific settings must be verified before executing a deployed pipeline.
+Notebook target Warehouse configurations, Warehouse procedure connections, Variable Library values, and other environment-specific settings must be verified before executing a deployed pipeline.
 
 ## Security and Operational Practices
 
@@ -682,7 +702,7 @@ Dataflow Gen2 destinations, Warehouse procedure connections, Variable Library va
 - Environment configuration is centralized in Fabric Variable Library.
 - Successful and failed executions are stored in operational log tables.
 - Failure branches record error information before pipeline termination.
-- Warehouse destinations and stored-procedure connections are verified before deployed pipelines are executed.
+- Notebook target connections and stored-procedure connections are verified before deployed pipelines are executed.
 - Production is not currently provisioned.
 - Trial capacity consumption is limited through a lightweight public dataset and a single daily Development schedule.
 
@@ -692,7 +712,7 @@ Dataflow Gen2 destinations, Warehouse procedure connections, Variable Library va
 
 - access to Microsoft Fabric capacity;
 - permission to create and manage a Warehouse;
-- permission to create Dataflow Gen2 and Data Factory Pipeline items;
+- permission to create Fabric Notebook and Data Factory Pipeline items;
 - permission to create a Variable Library;
 - access to Fabric Git integration;
 - access to Fabric Deployment Pipelines;
@@ -704,9 +724,9 @@ Dataflow Gen2 destinations, Warehouse procedure connections, Variable Library va
 1. Create or assign the Development workspace.
 2. Connect the Development workspace to this GitHub repository.
 3. Synchronize the supported Microsoft Fabric item definitions.
-4. Verify the `NorthwindWarehouse` SQL project.
-5. Verify all eight Dataflow Gen2 Warehouse destinations.
-6. Verify all stored-procedure activity connections in `pl_northwind_full_load`.
+4. Verify the `NorthwindWarehouse` SQL project (including `dbo.stg_*` staging tables and `dbo.usp_promote_northwind_staging`).
+5. Verify `Notebook_1` target Warehouse configuration for staging writes.
+6. Verify all stored-procedure and Notebook activity connections in `pl_northwind_full_load`.
 7. Confirm the Default Variable Library value set is active in Development.
 8. Confirm access to the public Northwind OData endpoint.
 9. Run the complete Development pipeline once.
@@ -721,7 +741,7 @@ Dataflow Gen2 destinations, Warehouse procedure connections, Variable Library va
 18. Compare Development and Test through the Deployment Pipeline.
 19. Review selected Warehouse schema changes before deployment.
 20. Deploy only the reviewed items.
-21. Verify environment-specific Warehouse destinations and procedure connections.
+21. Verify environment-specific Notebook targets, Warehouse connections, and procedure connections.
 22. Run the complete Test pipeline.
 23. Verify the final Test monitoring and quality records.
 
@@ -729,17 +749,13 @@ Do not store credentials, tokens, tenant identifiers, private connection informa
 
 ## Known Limitations
 
-- The solution uses full-load ingestion rather than incremental CDC.
+- The solution uses full-load ingestion with staging and atomic promotion rather than incremental CDC.
 - Northwind is a static public demonstration dataset.
 - Expected dimension counts are specific to the validated Northwind snapshot.
-- The full-load procedure truncates active source tables before external ingestion.
-- An ingestion failure after truncation can leave the source layer empty or partially loaded until the next successful execution.
-- A production implementation should use staging tables and controlled data promotion.
-- Dataflow Gen2 CI/CD capabilities include preview functionality.
 - Warehouse deployment through Fabric Deployment Pipelines includes preview functionality.
 - Some Warehouse column changes cannot be applied through generated `ALTER COLUMN` operations.
 - Existing target schema drift may require a controlled migration before deployment.
-- Dataflow destinations and stored-procedure connections require environment-specific verification.
+- Notebook target connections and stored-procedure connections require environment-specific verification.
 - Production is not currently implemented.
 - Microsoft Fabric Trial resources expire unless the workspaces are assigned to eligible capacity.
 - Historical test failures remain in operational logs by design.
@@ -758,7 +774,7 @@ fabric-northwind-orchestration/
 │   │   ├── StoredProcedures/
 │   │   └── Tables/
 │   └── NorthwindWarehouse.sqlproj
-├── df_ingest_northwind.Dataflow/
+├── Notebook_1.Notebook/
 ├── pl_northwind_full_load.DataPipeline/
 ├── vl_northwind_config.VariableLibrary/
 ├── deployment-pipeline.png
@@ -779,8 +795,9 @@ The repository also contains:
 ## Key Skills Demonstrated
 
 - Microsoft Fabric Data Factory
-- Dataflow Gen2
-- Power Query Online
+- Python & PySpark (Data Ingestion)
+- Staging & Atomic Swap architecture patterns
+- Advanced T-SQL transactions
 - Microsoft Fabric Warehouse
 - Data Factory Pipelines
 - T-SQL stored procedures
@@ -808,7 +825,7 @@ The repository also contains:
 
 ### Workspace and Task Flow
 
-The Development workspace contains the synchronized Dataflow Gen2, Warehouse, Pipeline, and Variable Library items.
+The Development workspace contains the synchronized Notebook, Warehouse, Pipeline, and Variable Library items.
 
 The Task Flow documents the logical dependency chain from environment configuration through orchestration and ingestion to storage.
 
@@ -830,6 +847,8 @@ v1.0.0
 
 The hardened implementation introduces:
 
+- PySpark OData ingestion into Warehouse staging tables;
+- atomic T-SQL staging-to-active promotion;
 - a continuous date dimension;
 - extended relationship and business-rule controls;
 - source-to-fact reconciliation;
