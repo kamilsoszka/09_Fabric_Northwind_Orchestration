@@ -7,12 +7,6 @@
   "queryGroups": [],
   "documentLocale": "en-US",
   "queriesMetadata": {
-    "DefaultDestination": {
-      "queryId": "e421bf48-c7a4-491c-b028-954d9b79cd5b",
-      "queryName": "DefaultDestination",
-      "isHidden": true,
-      "loadEnabled": false
-    },
     "Categories": {
       "queryId": "f297fb3e-2947-49b8-85f1-08fe91294578",
       "queryName": "Categories"
@@ -20,6 +14,12 @@
     "Customers": {
       "queryId": "f485146e-2f82-4d8c-aabe-00b3ea9afb23",
       "queryName": "Customers"
+    },
+    "DefaultDestination": {
+      "queryId": "e421bf48-c7a4-491c-b028-954d9b79cd5b",
+      "queryName": "DefaultDestination",
+      "isHidden": true,
+      "loadEnabled": false
     },
     "Employees": {
       "queryId": "fc63c795-1681-41b2-8afa-b59dabde6048",
@@ -33,6 +33,12 @@
       "queryId": "91e95c8d-1942-4e80-a2a9-9c9ae73f344c",
       "queryName": "Orders"
     },
+    "Orders_DataDestination": {
+      "queryId": "438fb8cb-71b6-4db2-9581-653d42b01f25",
+      "queryName": "Orders_DataDestination",
+      "isHidden": true,
+      "loadEnabled": false
+    },
     "Products": {
       "queryId": "8351d96a-312a-41ab-80c5-cd9b52ce279b",
       "queryName": "Products"
@@ -44,12 +50,6 @@
     "Suppliers": {
       "queryId": "abc9611a-059e-45ff-99a7-d18d3a4589e8",
       "queryName": "Suppliers"
-    },
-    "Orders_DataDestination": {
-      "queryId": "438fb8cb-71b6-4db2-9581-653d42b01f25",
-      "queryName": "Orders_DataDestination",
-      "isHidden": true,
-      "loadEnabled": false
     }
   },
   "connections": [
