@@ -12,7 +12,8 @@ in
 shared Customers = let
   Source = OData.Feed("https://services.odata.org/v4/northwind/northwind.svc/", null, [Implementation = "2.0"]),
   #"Navigation 1" = Source{[Name = "Customers", Signature = "table"]}[Data],
-  #"Choose columns" = Table.SelectColumns(#"Navigation 1", {"CustomerID", "CompanyName", "ContactName", "ContactTitle", "Address", "City", "Region", "PostalCode", "Country", "Phone", "Fax"})
+  #"Buffered Data" = Table.Buffer(#"Navigation 1"),
+  #"Choose columns" = Table.SelectColumns(#"Buffered Data", {"CustomerID", "CompanyName", "ContactName", "ContactTitle", "Address", "City", "Region", "PostalCode", "Country", "Phone", "Fax"})
 in
   #"Choose columns";
 [BindToDefaultDestination = true]

@@ -4,64 +4,6 @@
       {
         "type": "SqlServerStoredProcedure",
         "typeProperties": {
-          "storedProcedureName": "[dbo].[usp_prepare_northwind_full_load]"
-        },
-        "connectionSettings": {
-          "name": "NorthwindWarehouse",
-          "properties": {
-            "type": "DataWarehouse",
-            "typeProperties": {
-              "artifactId": "9c42692f-2a4c-99de-4380-2af93e3109c2",
-              "endpoint": "6r7u65u5myfubmdehbiciaitxm-3j5m3rzlxdpufjbqaawpv6idbe.datawarehouse.fabric.microsoft.com",
-              "workspaceId": "00000000-0000-0000-0000-000000000000"
-            },
-            "externalReferences": {
-              "connection": "c64006a6-6aa2-4ff8-a85d-2788c26af656"
-            },
-            "annotations": []
-          }
-        },
-        "policy": {
-          "timeout": "0.12:00:00",
-          "retry": 0,
-          "retryIntervalInSeconds": 30,
-          "secureInput": false,
-          "secureOutput": false
-        },
-        "name": "Prepare Northwind Full Load",
-        "description": "Truncates Northwind staging tables before the Dataflow Gen2 full reload.",
-        "dependsOn": []
-      },
-      {
-        "type": "RefreshDataflow",
-        "typeProperties": {
-          "dataflowId": "1dd14799-190e-bca8-433d-d89957f4677d",
-          "workspaceId": "00000000-0000-0000-0000-000000000000",
-          "notifyOption": "NoNotification",
-          "dataflowType": "DataflowFabric",
-          "executeMashupQueriesOnly": true
-        },
-        "policy": {
-          "timeout": "0.12:00:00",
-          "retry": 0,
-          "retryIntervalInSeconds": 30,
-          "secureInput": false,
-          "secureOutput": false
-        },
-        "name": "Load Northwind Data",
-        "description": "Runs the Northwind Dataflow Gen2 to reload all source tables into the Warehouse.",
-        "dependsOn": [
-          {
-            "activity": "Prepare Northwind Full Load",
-            "dependencyConditions": [
-              "Succeeded"
-            ]
-          }
-        ]
-      },
-      {
-        "type": "SqlServerStoredProcedure",
-        "typeProperties": {
           "storedProcedureName": "[dbo].[usp_log_northwind_pipeline_success]",
           "storedProcedureParameters": {
             "EnvironmentName": {
@@ -138,7 +80,7 @@
             },
             "ErrorMessage": {
               "value": {
-                "value": "@activity('Load Northwind Data').error.message",
+                "value": "@activity('Notebook1').error.message",
                 "type": "Expression"
               },
               "type": "String"
@@ -189,7 +131,7 @@
         "description": "Writes failed pipeline execution details to dbo.PipelineRunLog.",
         "dependsOn": [
           {
-            "activity": "Load Northwind Data",
+            "activity": "Notebook1",
             "dependencyConditions": [
               "Failed"
             ]
@@ -216,7 +158,7 @@
       {
         "type": "SqlServerStoredProcedure",
         "typeProperties": {
-          "storedProcedureName": "[analytics].[usp_refresh_analytical_model]"
+          "storedProcedureName": "[dbo].[usp_promote_northwind_staging]"
         },
         "connectionSettings": {
           "name": "NorthwindWarehouse",
@@ -240,11 +182,11 @@
           "secureInput": false,
           "secureOutput": false
         },
-        "name": "Refresh Analytical Model",
+        "name": "Promote Staging Data",
         "description": "Rebuilds the curated analytical dimensions and sales fact table after the source reload.",
         "dependsOn": [
           {
-            "activity": "Load Northwind Data",
+            "activity": "Notebook1",
             "dependencyConditions": [
               "Succeeded"
             ]
@@ -265,7 +207,7 @@
             },
             "ErrorMessage": {
               "value": {
-                "value": "@activity('Refresh Analytical Model').error.message\n",
+                "value": "@activity('Promote Staging Data').error.message\n",
                 "type": "Expression"
               },
               "type": "String"
@@ -316,7 +258,7 @@
         "description": "Writes analytical model refresh failure details to dbo.PipelineRunLog.",
         "dependsOn": [
           {
-            "activity": "Refresh Analytical Model",
+            "activity": "Promote Staging Data",
             "dependencyConditions": [
               "Failed"
             ]
@@ -387,7 +329,60 @@
         "description": "Runs measurable data quality checks after the analytical model refresh.",
         "dependsOn": [
           {
-            "activity": "Refresh Analytical Model",
+            "activity": "Stored procedure1",
+            "dependencyConditions": [
+              "Succeeded"
+            ]
+          }
+        ]
+      },
+      {
+        "type": "TridentNotebook",
+        "typeProperties": {
+          "notebookId": "6663e629-25fd-aedc-470d-166c74dba8dc",
+          "workspaceId": "00000000-0000-0000-0000-000000000000"
+        },
+        "policy": {
+          "timeout": "0.12:00:00",
+          "retry": 0,
+          "retryIntervalInSeconds": 30,
+          "secureInput": false,
+          "secureOutput": false
+        },
+        "name": "Notebook1",
+        "dependsOn": []
+      },
+      {
+        "type": "SqlServerStoredProcedure",
+        "typeProperties": {
+          "storedProcedureName": "[analytics].[usp_refresh_analytical_model]"
+        },
+        "connectionSettings": {
+          "name": "NorthwindWarehouse",
+          "properties": {
+            "type": "DataWarehouse",
+            "typeProperties": {
+              "artifactId": "9c42692f-2a4c-99de-4380-2af93e3109c2",
+              "endpoint": "6r7u65u5myfubmdehbiciaitxm-3j5m3rzlxdpufjbqaawpv6idbe.datawarehouse.fabric.microsoft.com",
+              "workspaceId": "00000000-0000-0000-0000-000000000000"
+            },
+            "externalReferences": {
+              "connection": "c64006a6-6aa2-4ff8-a85d-2788c26af656"
+            },
+            "annotations": []
+          }
+        },
+        "policy": {
+          "timeout": "0.12:00:00",
+          "retry": 0,
+          "retryIntervalInSeconds": 30,
+          "secureInput": false,
+          "secureOutput": false
+        },
+        "name": "Stored procedure1",
+        "dependsOn": [
+          {
+            "activity": "Promote Staging Data",
             "dependencyConditions": [
               "Succeeded"
             ]
