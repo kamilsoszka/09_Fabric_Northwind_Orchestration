@@ -1,45 +1,58 @@
 # Fabric Northwind Orchestration
 
-Metadata-driven ingestion, orchestration, dimensional modeling, automated data quality, operational monitoring, and controlled Development-to-Test deployment built with Microsoft Fabric.
+[![CI](https://github.com/kamilsoszka/fabric-northwind-orchestration/actions/workflows/ci.yml/badge.svg)](https://github.com/kamilsoszka/fabric-northwind-orchestration/actions/workflows/ci.yml)
+[![Microsoft Fabric](https://img.shields.io/badge/Microsoft_Fabric-Warehouse_%26_Data_Factory-742774?logo=microsoft&logoColor=white)](#architecture)
+[![PySpark](https://img.shields.io/badge/Ingestion-PySpark-E25A1C?logo=apachespark&logoColor=white)](#why-staging)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
+Config-driven ingestion, orchestration, dimensional modeling, automated data quality, operational monitoring, CI/CD governance, and controlled Development-to-Test deployment built with Microsoft Fabric.
+
+## TL;DR
+
+- **Problem:** Truncating active Warehouse tables prior to external OData extraction risks leaving analytical tables empty or partially populated whenever the public API times out or drops connections mid-load.
+- **Solution:** Implemented a **Staging + Transactional Promotion** pattern (`Notebook_1` PySpark ingestion into `dbo.stg_*` -> `dbo.usp_promote_northwind_staging` truncate-and-reload in a single T-SQL transaction), a curated star-schema dimensional model (`analytics` schema), automated GitHub Actions CI (`Pytest` + `Ruff`), and controlled `Development -> Test` Deployment Pipeline promotion.
+- **Result:** `2,155` `FactSales` rows reconciled (`0.00` freight discrepancy across `830` distinct orders), **11 logged checks (8 row-count, 3 date-integrity) + in-transaction key, RI, and reconciliation controls** passing, and end-to-end validated Test pipeline execution (`v2.0.0`).
+
+## Project Screenshots
+
+### Workspace and Task Flow
+
+![Microsoft Fabric workspace and Northwind Orchestration Task Flow](workspace-overview.png)
+
+### Deployment Pipeline
+
+![Microsoft Fabric Northwind Orchestration Deployment Pipeline](deployment-pipeline.png)
 
 ## Project Overview
 
-Fabric Northwind Orchestration demonstrates how to build, operate, monitor, version, and deploy a controlled batch data pipeline in Microsoft Fabric.
+Fabric Northwind Orchestration (`v2.0.0`) demonstrates how to build, operate, monitor, version, and deploy a controlled batch data pipeline in Microsoft Fabric.
 
 The solution:
 
 - ingests eight Northwind source tables from a public OData service using a PySpark Notebook;
-- isolates ingestion into Warehouse staging tables before promoting data via an atomic T-SQL transaction;
-- loads the active source tables into Microsoft Fabric Warehouse;
-- rebuilds a curated dimensional model;
-- generates a continuous date dimension;
-- validates dimensional relationships and business rules;
+- isolates ingestion into Warehouse staging tables before promoting data via a single T-SQL transaction (truncate-and-reload);
+- rebuilds a curated dimensional model and continuous date dimension;
+- validates dimensional relationships, keys, and business rules;
 - reconciles source and analytical data;
 - records successful and failed pipeline executions;
-- supports environment-specific configuration;
-- versions supported Fabric items in GitHub;
-- deploys controlled changes from Development to Test.
+- supports environment-specific configuration via Variable Library;
+- enforces automated code and configuration checks via GitHub Actions CI (`Pytest`, `Ruff`);
+- versions supported Fabric items in GitHub and deploys controlled changes from Development to Test.
 
-The project was built with Microsoft Fabric Trial resources. It does not require an Azure subscription, paid external services, or paid data sources.
+The project was built with Microsoft Fabric Trial resources and requires no Azure subscription or paid services.
 
 ## Business Scenario
 
-A company needs a repeatable, resilient, and observable process for loading operational sales data into an analytical warehouse.
-
-The process must:
+A company needs a repeatable, resilient, and observable process for loading operational sales data into an analytical warehouse:
 
 - ingest customer, order, product, employee, supplier, category, shipping, and order-line data;
 - prevent duplicate accumulation and protect active tables against partial loads during repeated full loads;
-- rebuild a dimensional analytical model;
-- preserve a clearly defined fact-table grain;
+- rebuild a dimensional analytical model while preserving a clearly defined fact-table grain;
 - generate a continuous calendar from available source dates;
-- validate data after every analytical model refresh;
-- reconcile source and analytical values;
+- validate data and reconcile source-to-fact values after every analytical refresh;
 - record successful and failed pipeline executions;
-- support environment-specific configuration;
-- run automatically on a defined schedule;
-- maintain supported Microsoft Fabric item definitions in GitHub;
-- deploy controlled changes from Development to Test.
+- support environment-specific configuration and scheduled runs;
+- maintain supported Microsoft Fabric item definitions in GitHub with automated CI checks and controlled `Development -> Test` deployment.
 
 ## Architecture
 
@@ -48,7 +61,7 @@ flowchart LR
     OData["Northwind OData Service"]
     NB["Notebook (PySpark)<br/>Notebook_1"]
     STG["Staging Tables<br/>dbo.stg_*"]
-    SWAP["T-SQL Atomic Swap Procedure<br/>dbo.usp_promote_northwind_staging"]
+    PROMOTE["T-SQL Transactional Promotion<br/>dbo.usp_promote_northwind_staging"]
     SOURCE["Active Tables<br/>dbo.*"]
     MODEL["Dimensional Model<br/>analytics schema"]
     DATE["Continuous Date Dimension<br/>analytics.DimDate"]
@@ -56,16 +69,17 @@ flowchart LR
     LOG["Operational Monitoring<br/>PipelineRunLog"]
     VAR["Variable Library<br/>vl_northwind_config"]
     PIPE["Data Factory Pipeline<br/>pl_northwind_full_load"]
-    GIT["GitHub Source Control"]
+    GIT["GitHub Source Control (main)"]
+    CI["GitHub Actions CI (Pytest + Ruff)"]
     DEPLOY["Deployment Pipeline<br/>Development to Test"]
 
     OData --> NB
     VAR --> PIPE
     PIPE --> NB
     NB --> STG
-    STG --> SWAP
-    PIPE --> SWAP
-    SWAP --> SOURCE
+    STG --> PROMOTE
+    PIPE --> PROMOTE
+    PROMOTE --> SOURCE
     SOURCE --> MODEL
     SOURCE --> DATE
     PIPE --> MODEL
@@ -76,18 +90,28 @@ flowchart LR
     PIPE -. source control .-> GIT
     SOURCE -. source control .-> GIT
     VAR -. source control .-> GIT
-    GIT --> DEPLOY
+    GIT --> CI
+    CI -. manual gate .-> DEPLOY
 ```
+
+## Key Engineering Decisions
+
+| Decision | Rationale & Rejected Alternatives |
+| --- | --- |
+| **Staging + Transactional Promotion (`dbo.stg_*` + `dbo.usp_promote_northwind_staging` truncate-and-reload in a single transaction) instead of direct pre-extraction `TRUNCATE`** | Isolates external OData API timeouts and network drops inside transient staging tables so active `dbo.*` tables remain complete and queryable throughout extraction, promoting in one rollback-safe T-SQL transaction. *Rejected:* truncating active `dbo.*` tables before extraction, which left downstream queries exposed to empty or partial tables on mid-stream API failures. |
+| **Order Freight allocated to lowest `ProductID` line instead of repeating across lines** | Source `Orders.Freight` exists at order grain (`830` orders) while `FactSales` is at order-product-line grain (`2,155` rows). Storing freight once per order on the lowest `ProductID` line (`0` on remaining lines) keeps `SUM(OrderFreight)` strictly additive (`64,942.69` = `64,942.69`, diff `0.00`) within a single fact table. *Rejected:* repeating header freight on every detail line (inflating sums) or splitting order metrics across two separate fact tables. |
+| **Controlled full-load strategy instead of incremental CDC** | Northwind is a static, lightweight (`2,155` line rows) OData sample dataset with no change-tracking watermarks or CDC endpoints; full-load staging overwrite plus transactional promotion delivers deterministic idempotency with minimal operational complexity. *Rejected:* building custom watermark state tracking or synthetic diffing without source CDC support. |
+| **Recreated Type 1 dimensions instead of SCD Type 2** | Matches the static Northwind source where historical attribute-versioning metadata (`ValidFrom`/`ValidTo`) does not exist, keeping `analytics.usp_refresh_analytical_model` concise and deterministic. *Rejected:* implementing SCD Type 2 effective-dating pipelines for attributes that never change in the source dataset. |
 
 ## Why Staging?
 
-In an earlier iteration, active source tables (`dbo.*`) were truncated prior to external ingestion. If the public OData API dropped the connection, timed out, or failed mid-extraction, the active tables could be left empty or only partially populated—breaking downstream analytical queries and dimensional refreshes until the next successful run.
+In an earlier iteration, active source tables (`dbo.*`) were truncated prior to external ingestion. If the public OData API dropped the connection, timed out, or failed mid-extraction, the active tables could be left empty or only partially populated - breaking downstream analytical queries and dimensional refreshes until the next successful run.
 
-To eliminate this single point of failure, the pipeline now implements a **Staging + Atomic Swap** pattern:
+To eliminate this single point of failure, the pipeline implements a **Staging + Transactional Promotion (truncate-and-reload in a single transaction)** pattern:
 
-1. **Fault Isolation (`Notebook_1` → `dbo.stg_*`):** The PySpark Notebook extracts all eight OData entities and writes them strictly to dedicated staging tables (`dbo.stg_*`). Any API timeout, network drop, or schema issue fails cleanly inside the staging layer without touching active production tables.
+1. **Fault Isolation (`Notebook_1` -> `dbo.stg_*`):** The PySpark Notebook extracts all eight OData entities and writes them strictly to dedicated staging tables (`dbo.stg_*`). Any API timeout, network drop, or schema issue fails cleanly inside the staging layer without touching active production tables.
 2. **Pre-Promotion Integrity:** Active `dbo.*` tables remain intact, complete, and queryable throughout the entire extraction phase.
-3. **Transactional Promotion (`dbo.usp_promote_northwind_staging`):** Once extraction succeeds, a T-SQL stored procedure validates the staged payload, truncates the active tables, and promotes the staged records inside a single database transaction. If any error occurs during promotion, the transaction rolls back automatically, preserving the last known good dataset.
+3. **Transactional Promotion (`dbo.usp_promote_northwind_staging`):** Once extraction succeeds, a T-SQL stored procedure validates the staged payload, truncates the active tables, and inserts the staged records inside a single database transaction. If any error occurs during promotion, the transaction rolls back automatically, preserving the last known good dataset.
 
 ## Microsoft Fabric Components
 
@@ -99,7 +123,7 @@ To eliminate this single point of failure, the pipeline now implements a **Stagi
 | Variable Library | `vl_northwind_config` | Stores environment-specific configuration |
 | Task Flow | `Northwind Orchestration Flow` | Documents logical dependencies between Development workspace items |
 | Deployment Pipeline | `Northwind Orchestration Deployment` | Promotes selected changes from Development to Test |
-| GitHub repository | `fabric-northwind-orchestration` | Stores version-controlled Fabric item definitions and documentation |
+| GitHub repository | `fabric-northwind-orchestration` | Stores version-controlled Fabric item definitions, CI workflows, tests, and documentation |
 
 ## Source Data
 
@@ -109,226 +133,85 @@ The project uses the public Northwind OData service:
 https://services.odata.org/v4/northwind/northwind.svc/
 ```
 
-The following tables are ingested:
-
-- `Categories`
-- `Customers`
-- `Employees`
-- `Order_Details`
-- `Orders`
-- `Products`
-- `Shippers`
-- `Suppliers`
-
-OData navigation columns and unnecessary binary columns are removed before loading into the staging layer.
+Ingested tables: `Categories`, `Customers`, `Employees`, `Order_Details`, `Orders`, `Products`, `Shippers`, `Suppliers`. OData navigation columns and unnecessary binary columns are removed before loading into the staging layer.
 
 ## Orchestration Flow
 
-The pipeline executes the following success path:
+Success path:
 
 ```text
 Ingest Northwind to Staging (Notebook_1)
-→ Promote Staging to Active Layer (dbo.usp_promote_northwind_staging)
-→ Refresh Analytical Model
-→ Validate Data Quality
-→ Log Pipeline Success
+-> Promote Staging to Active Layer (dbo.usp_promote_northwind_staging)
+-> Refresh Analytical Model
+-> Validate Data Quality
+-> Log Pipeline Success
 ```
 
 ### Failure handling
 
-The pipeline implements explicit failure handling for ingestion, staging promotion, and analytical-model refresh failures.
+The pipeline implements explicit failure paths for all operational stages:
 
-Ingestion / promotion failure path:
+- **Ingestion / promotion failure path:**
+  ```text
+  Ingest Northwind to Staging / Promote Staging
+  -> Log Pipeline Failure
+  -> Terminate Pipeline as Failed
+  ```
+- **Analytical-model refresh failure path:**
+  ```text
+  Refresh Analytical Model
+  -> Log Analytical Model Failure
+  -> Terminate Model Refresh as Failed
+  ```
+- **Data quality failure path:**
+  ```text
+  Validate Data Quality (T-SQL exception on check failure)
+  -> Log Pipeline Failure
+  -> Terminate Pipeline as Failed
+  ```
 
-```text
-Ingest Northwind to Staging / Promote Staging
-→ Log Pipeline Failure
-→ Terminate Pipeline as Failed
-```
-
-Analytical-model refresh failure path:
-
-```text
-Refresh Analytical Model
-→ Log Analytical Model Failure
-→ Terminate Model Refresh as Failed
-```
-
-Error information is recorded before the pipeline explicitly terminates with a failed status, while the staging architecture ensures active `dbo.*` tables remain unaffected if extraction fails.
+Error information is recorded in `dbo.PipelineRunLog` before termination, while staging preserves active `dbo.*` tables if extraction fails.
 
 ## Full-Load Strategy
 
-The pipeline executes a controlled full-load strategy combining PySpark staging ingestion with an atomic T-SQL promotion:
-
 1. `Notebook_1` overwrites the eight staging tables (`dbo.stg_*`) with freshly extracted OData records.
-2. Once ingestion completes successfully, `pl_northwind_full_load` executes:
+2. Once ingestion completes successfully, `pl_northwind_full_load` executes `dbo.usp_promote_northwind_staging`.
+3. Inside a single explicit transaction, the procedure validates the staged tables, truncates the eight active source tables, and promotes the staged data into `dbo.Order_Details`, `dbo.Orders`, `dbo.Products`, `dbo.Categories`, `dbo.Customers`, `dbo.Employees`, `dbo.Shippers`, and `dbo.Suppliers`.
 
-```text
-dbo.usp_promote_northwind_staging
-```
-
-3. Inside a single explicit transaction, the procedure validates the staged tables, truncates the eight active source tables, and promotes the staged data into:
-
-```text
-dbo.Order_Details
-dbo.Orders
-dbo.Products
-dbo.Categories
-dbo.Customers
-dbo.Employees
-dbo.Shippers
-dbo.Suppliers
-```
-
-Repeated successful pipeline runs rebuild the active source layer with stable row counts, do not accumulate duplicates, and never expose partial loads to downstream consumers.
+Repeated successful runs rebuild the active source layer with stable row counts, no duplicates, and no partial loads exposed to downstream consumers.
 
 ## Warehouse Design
 
-The project uses two principal Warehouse schemas.
+The project uses an intentional `dbo` (staging + active source) and `analytics` (dimensional model) schema separation tailored for this Warehouse-focused orchestration solution rather than Bronze/Silver/Gold lakehouse schemas:
 
-### Staging & active source layer (`dbo` schema)
-
-The `dbo` schema separates transient ingestion targets from active operational source tables:
-
-Staging tables:
-
-```text
-dbo.stg_Categories
-dbo.stg_Customers
-dbo.stg_Employees
-dbo.stg_Order_Details
-dbo.stg_Orders
-dbo.stg_Products
-dbo.stg_Shippers
-dbo.stg_Suppliers
-```
-
-Active source tables:
-
-```text
-dbo.Categories
-dbo.Customers
-dbo.Employees
-dbo.Order_Details
-dbo.Orders
-dbo.Products
-dbo.Shippers
-dbo.Suppliers
-```
-
-### Analytical layer (`analytics` schema)
-
-The `analytics` schema stores the dimensional model.
-
-Dimensions:
-
-```text
-analytics.DimCategory
-analytics.DimCustomer
-analytics.DimDate
-analytics.DimEmployee
-analytics.DimProduct
-analytics.DimShipper
-analytics.DimSupplier
-```
-
-Fact table:
-
-```text
-analytics.FactSales
-```
-
-The project uses an intentional `dbo` (staging + active source) and `analytics` separation tailored for this Warehouse-focused orchestration solution rather than separate Bronze, Silver, and Gold lakehouse schemas.
+- **Staging tables (`dbo.stg_*`):** `stg_Categories`, `stg_Customers`, `stg_Employees`, `stg_Order_Details`, `stg_Orders`, `stg_Products`, `stg_Shippers`, `stg_Suppliers`.
+- **Active source tables (`dbo.*`):** `Categories`, `Customers`, `Employees`, `Order_Details`, `Orders`, `Products`, `Shippers`, `Suppliers`.
+- **Analytical dimensions (`analytics.*`):** `DimCategory`, `DimCustomer`, `DimDate`, `DimEmployee`, `DimProduct`, `DimShipper`, `DimSupplier`.
+- **Analytical fact (`analytics.*`):** `FactSales`.
 
 ## Dimensional Model
 
 ### FactSales grain
 
-The grain of `analytics.FactSales` is:
-
-```text
-One order-product line
-```
-
-The unique grain is represented by:
-
-```text
-OrderKey + ProductKey
-```
-
-The validated source and fact row counts are both `2,155`.
+- **Grain:** One order-product line (`OrderKey + ProductKey`).
+- **Validated count:** `2,155` source rows and `2,155` fact rows.
 
 ### Date dimension
 
-`analytics.DimDate` is generated as a continuous calendar from the minimum and maximum source dates found in:
+`analytics.DimDate` is generated as a continuous calendar from the minimum and maximum source dates found across `Orders.OrderDate`, `Orders.RequiredDate`, and `Orders.ShippedDate`:
 
-- `Orders.OrderDate`
-- `Orders.RequiredDate`
-- `Orders.ShippedDate`
-
-Validated date range:
-
-```text
-1996-07-04 to 1998-06-11
-```
-
-Validated number of calendar rows:
-
-```text
-708
-```
-
-`FactSales` contains three date roles:
-
-- `OrderDateKey`
-- `RequiredDateKey`
-- `ShippedDateKey`
-
-`OrderDateKey` and `RequiredDateKey` are required. `ShippedDateKey` may be null for orders that have not been shipped.
+- **Validated date range:** `1996-07-04` to `1998-06-11` (`708` calendar rows).
+- **Fact date roles:** `OrderDateKey` (required), `RequiredDateKey` (required), `ShippedDateKey` (nullable for unshipped orders).
 
 ### Product relationships
 
-`analytics.DimProduct` references:
+`analytics.DimProduct` references `analytics.DimCategory` (`CategoryKey`) and `analytics.DimSupplier` (`SupplierKey`), validated with zero missing references.
 
-- `analytics.DimCategory` through `CategoryKey`;
-- `analytics.DimSupplier` through `SupplierKey`.
+### Sales measures and freight allocation
 
-Both relationships were validated with zero missing references.
+`analytics.FactSales` stores `Quantity`, `UnitPrice`, `DiscountRate`, gross sales (`Quantity * UnitPrice`), net sales (`Quantity * UnitPrice * (1 - DiscountRate)`), and `OrderFreight`.
 
-### Sales measures
-
-`analytics.FactSales` stores:
-
-- quantity;
-- unit price;
-- discount rate;
-- gross sales amount;
-- net sales amount;
-- order freight.
-
-Gross sales are calculated as:
-
-```text
-Quantity × UnitPrice
-```
-
-Net sales are calculated as:
-
-```text
-Quantity × UnitPrice × (1 - DiscountRate)
-```
-
-### Order freight allocation
-
-Source freight exists at the order grain, while `FactSales` uses the order-product-line grain.
-
-To prevent repeated freight values from being summed once for every product line, the analytical refresh procedure stores order freight exactly once per order.
-
-The freight value is assigned to the order line with the lowest `ProductID`. All remaining lines for the same order receive zero freight.
-
-This deterministic allocation preserves an additive `SUM(OrderFreight)` while retaining the declared fact-table grain.
-
-Validated freight reconciliation:
+Source freight exists at order grain (`830` orders), while `FactSales` uses line grain (`2,155` rows). To preserve an additive `SUM(OrderFreight)`, the analytical refresh assigns order freight to the line with the lowest `ProductID` and sets remaining lines of that order to `0`:
 
 ```text
 Source freight: 64,942.69
@@ -341,221 +224,59 @@ Orders with invalid freight allocation: 0
 
 | Procedure | Purpose |
 |---|---|
-| `dbo.usp_promote_northwind_staging` | Atomically truncates active tables and promotes validated staging data using a single transaction |
-| `analytics.usp_refresh_analytical_model` | Rebuilds the continuous date dimension, analytical dimensions, and `FactSales` |
-| `dbo.usp_validate_northwind_data_quality` | Executes and records measurable data-quality checks |
+| `dbo.usp_promote_northwind_staging` | Validates staging data, truncates active tables, and inserts staged records inside one transaction |
+| `analytics.usp_refresh_analytical_model` | Rebuilds `DimDate`, analytical dimensions, and `FactSales` with in-transaction key, RI, and reconciliation controls |
+| `dbo.usp_validate_northwind_data_quality` | Executes and logs the 11 post-refresh checks into `dbo.DataQualityRunLog` |
 | `dbo.usp_log_northwind_pipeline_success` | Records successful pipeline executions |
 | `dbo.usp_log_northwind_pipeline_failure` | Records failed pipeline executions and error details |
 
 ## Analytical Refresh Controls
 
-`analytics.usp_refresh_analytical_model` executes the model refresh inside a database transaction.
-
-The procedure:
-
-- calculates the source date range;
-- rejects an empty date range;
-- calculates the expected source-to-fact row count dynamically;
-- rebuilds the continuous date dimension;
-- rebuilds all dimensions and the fact table;
-- validates row counts;
-- validates key uniqueness;
-- validates the fact-table grain;
-- validates dimensional relationships;
-- validates date relationships;
-- validates source date chronology;
-- validates sales calculations;
-- reconciles source and fact freight;
-- validates order-level freight allocation;
-- commits only after all controls succeed;
-- rolls back the model refresh and rethrows the error when a control fails.
-
-Expected Northwind dimension counts remain fixed because the project uses the public static Northwind demonstration dataset. Source-to-fact reconciliation and date-range validation are calculated dynamically.
+`analytics.usp_refresh_analytical_model` executes inside a database transaction and validates key uniqueness, fact-table grain, dimensional RI, date relationships, source date chronology, sales calculations, source-to-fact row reconciliation, and order-level freight allocation before committing (rolling back and rethrowing on any failure).
 
 ## Data Quality Framework
 
-Quality results are written to:
+Post-refresh check results are written to `dbo.DataQualityRunLog`. Each successful run records **11 logged checks (8 static row-count checks, 3 date-integrity checks)**, complementing the in-transaction key, RI, and reconciliation controls enforced inside `analytics.usp_refresh_analytical_model`:
 
-```text
-dbo.DataQualityRunLog
-```
+| Check | Category | Expected value |
+|---|---|---:|
+| `DimCategory row count` | Row count | 8 |
+| `DimCustomer row count` | Row count | 91 |
+| `DimDate row count` | Row count (dynamic range) | 708 (validated snapshot) |
+| `DimEmployee row count` | Row count | 9 |
+| `DimProduct row count` | Row count | 77 |
+| `DimShipper row count` | Row count | 3 |
+| `DimSupplier row count` | Row count | 29 |
+| `FactSales row count` | Row count | 2,155 |
+| `Missing required fact date keys` | Date integrity | 0 |
+| `Invalid fact date relationships` | Date integrity | 0 |
+| `Invalid source date chronology` | Date integrity | 0 |
 
-The post-refresh validation procedure records 11 controls for each successful run:
-
-| Check | Expected value |
-|---|---:|
-| `DimCategory row count` | 8 |
-| `DimCustomer row count` | 91 |
-| `DimDate row count` | 708 for the validated source snapshot |
-| `DimEmployee row count` | 9 |
-| `DimProduct row count` | 77 |
-| `DimShipper row count` | 3 |
-| `DimSupplier row count` | 29 |
-| `FactSales row count` | 2,155 |
-| `Missing required fact date keys` | 0 |
-| `Invalid fact date relationships` | 0 |
-| `Invalid source date chronology` | 0 |
-
-The expected `DimDate` row count is calculated from the actual source date range during validation.
-
-If any control fails:
-
-1. the result is written to `DataQualityRunLog`;
-2. the validation procedure raises a T-SQL exception;
-3. the pipeline follows its failure path;
-4. error details are written to `PipelineRunLog`;
-5. the pipeline execution is marked as failed.
+If any logged check fails, the result is written to `DataQualityRunLog`, the procedure raises a T-SQL exception, the pipeline routes to its DQ failure branch (`PipelineRunLog`), and the execution is marked as failed.
 
 ## Pipeline Monitoring
 
-Pipeline history is stored in:
+Operational history is persisted in `dbo.PipelineRunLog` (`run_id`, pipeline name, `environment_name`, start/end timestamps, `RunStatus`, `ErrorMessage`, log timestamp). Both successful and failed executions are retained as audit evidence that failure branches and validation controls operated as designed.
 
-```text
-dbo.PipelineRunLog
-```
+## Environment Configuration & Environments
 
-Recorded fields include:
+The Variable Library exposes `vl_northwind_config.environment_name`, resolved dynamically in the pipeline via `@pipeline().libraryVariables.vl_northwind_config_environment_name`:
 
-- pipeline run identifier;
-- pipeline name;
-- environment name;
-- start time;
-- end time;
-- execution status;
-- error message;
-- log timestamp.
-
-The table supplements native Microsoft Fabric run history with queryable operational metadata.
-
-Both successful and failed executions are retained. Historical failures are not removed because they provide evidence that failure handling and validation controls operated as designed.
-
-## Environment Configuration
-
-The Variable Library contains:
-
-```text
-vl_northwind_config.environment_name
-```
-
-Configured value sets:
-
-| Value set | Value | Usage |
+| Stage | Workspace | Active Variable Set Value |
 |---|---|---|
-| Default | `Development` | Development workspace |
-| Test | `Test` | Test workspace |
+| Development | `Fabric Northwind Orchestration` | `Development` (Default) |
+| Test | `Fabric Northwind Orchestration Test` | `Test` |
 
-The active value set is selected independently in each environment.
+Deployment Pipeline (`Northwind Orchestration Deployment`) provisions `Development -> Test` (no Production stage provisioned).
 
-The pipeline resolves the value dynamically:
+### Warehouse schema compatibility (Deployment Incident)
 
-```text
-@pipeline().libraryVariables.vl_northwind_config_environment_name
-```
+During hardening, Deployment Pipeline detected schema drift in `analytics.DimDate` in Test, and generated `ALTER COLUMN` statements failed. The Test `DimDate` table was rebuilt via a controlled migration preserving all 708 rows (`1996-07-04` to `1998-06-11`), aligning column types/nullability, validating `DateKey` uniqueness and `IsWeekend`, and dropping the temporary backup table. Subsequent selective deployment of `NorthwindWarehouse` succeeded.
 
-A Production value set is not currently implemented.
+## Scheduling & Task Flow
 
-## Environments
-
-### Development
-
-Workspace:
-
-```text
-Fabric Northwind Orchestration
-```
-
-Active environment value:
-
-```text
-Development
-```
-
-### Test
-
-Workspace:
-
-```text
-Fabric Northwind Orchestration Test
-```
-
-Active environment value:
-
-```text
-Test
-```
-
-The current Deployment Pipeline contains two provisioned stages:
-
-```text
-Development → Test
-```
-
-A Production stage and Production workspace are not currently implemented.
-
-## Development-to-Test Deployment
-
-The project uses the Fabric Deployment Pipeline named:
-
-```text
-Northwind Orchestration Deployment
-```
-
-The hardened Warehouse version was:
-
-1. committed to GitHub;
-2. synchronized to the Development workspace;
-3. validated through a complete Development pipeline run;
-4. selectively deployed as `NorthwindWarehouse` to Test;
-5. validated through a complete Test pipeline run.
-
-### Warehouse schema compatibility
-
-Warehouse deployment uses preview deployment functionality and schema comparison.
-
-During hardening, Deployment Pipeline detected schema drift in `analytics.DimDate`. The initial deployment failed because Fabric Warehouse could not perform several generated `ALTER COLUMN` operations that required data validation or rewriting.
-
-The Test `DimDate` table was therefore rebuilt through a controlled migration that:
-
-- preserved all 708 rows;
-- preserved the date range from `1996-07-04` to `1998-06-11`;
-- aligned column types, lengths, and nullability with Development;
-- validated `DateKey` uniqueness;
-- validated `IsWeekend`;
-- removed the temporary backup table after a successful migration.
-
-After schema alignment, the selective Warehouse deployment completed successfully.
-
-## Scheduling
-
-The Development pipeline is configured to run:
-
-```text
-Daily at 06:00 AM
-Time zone: Warsaw
-```
-
-Failure notifications are configured for the project account.
-
-The displayed UTC offset depends on the active local time configuration. Scheduling should be verified after daylight-saving-time changes.
-
-## Task Flow
-
-The Development workspace Task Flow documents the logical structure:
-
-```text
-Develop → General → Get data → Store
-```
-
-Assigned items:
-
-```text
-vl_northwind_config
-→ pl_northwind_full_load
-→ Notebook_1
-→ NorthwindWarehouse
-```
-
-Task Flow connectors document logical dependencies. They do not execute physical data movement.
+- **Schedule (Development):** Daily at `06:00 AM` (`Warsaw` time zone; verify UTC offset after daylight-saving transitions), with failure notifications enabled.
+- **Task Flow:** The Development workspace Task Flow (`Develop -> General -> Get data -> Store`) documents the logical dependency chain `vl_northwind_config -> pl_northwind_full_load -> Notebook_1 -> NorthwindWarehouse` without executing physical data movement.
 
 ## Validated Results
 
@@ -566,45 +287,41 @@ Task Flow connectors document logical dependencies. They do not execute physical
 | Categories | 8 | 0 | 0 |
 | Customers | 91 | 0 | 0 |
 | Employees | 9 | 0 | 0 |
-| Order_Details | 2,155 | 0 | 0 |
+| Order_Details (`OrderID + ProductID`) | 2,155 | 0 | 0 |
 | Orders | 830 | 0 | 0 |
 | Products | 77 | 0 | 0 |
 | Shippers | 3 | 0 | 0 |
 | Suppliers | 29 | 0 | 0 |
 
-The `Order_Details` duplicate test uses the composite key:
-
-```text
-OrderID + ProductID
-```
-
 ### Analytical tables
 
 | Analytical table | Records |
 |---|---:|
-| DimCategory | 8 |
-| DimCustomer | 91 |
-| DimDate | 708 |
-| DimEmployee | 9 |
-| DimProduct | 77 |
-| DimShipper | 3 |
-| DimSupplier | 29 |
-| FactSales | 2,155 |
+| `DimCategory` | 8 |
+| `DimCustomer` | 91 |
+| `DimDate` | 708 |
+| `DimEmployee` | 9 |
+| `DimProduct` | 77 |
+| `DimShipper` | 3 |
+| `DimSupplier` | 29 |
+| `FactSales` | 2,155 |
 
 ### Business values
 
 | Metric | Validated value |
 |---|---:|
 | Distinct orders | 830 |
-| Distinct products in FactSales | 77 |
-| FactSales grain rows | 2,155 |
+| Distinct products in `FactSales` | 77 |
+| `FactSales` grain rows | 2,155 |
 | Total gross sales | 1,354,458.59 |
 | Total net sales | 1,265,792.93 |
 | Total quantity | 51,317 |
 | Source freight | 64,942.69 |
-| FactSales freight | 64,942.69 |
+| `FactSales` freight | 64,942.69 |
 | Freight difference | 0.00 |
 | Orders with invalid freight allocation | 0 |
+
+> **Precision Note:** Net sales (`1,265,792.93`) may vary slightly across Northwind implementations (e.g., `~1,265,793.04` in some classic SQL Server references), likely due to floating-point vs. fixed-decimal rounding differences on unit prices or discount rates during OData extraction and type conversion (unverified).
 
 ### Date validation
 
@@ -612,251 +329,78 @@ OrderID + ProductID
 |---|---|
 | Minimum date | 1996-07-04 |
 | Maximum date | 1998-06-11 |
-| Continuous date rows | 708 |
-| Expected continuous date rows | 708 |
+| Continuous date rows / Expected | 708 / 708 |
 | Weekend rows | 202 |
 
 ## Validated Test Execution
 
-The final Test pipeline execution completed successfully.
-
-Pipeline run identifier:
-
-```text
-1454a84c-6893-4f34-8ce3-5c7e65f4af73
-```
-
-The following activities succeeded:
-
-```text
-Ingest Northwind to Staging (Notebook_1)
-Promote Staging to Active Layer
-Refresh Analytical Model
-Validate Data Quality
-Log Pipeline Success
-```
-
-The execution was recorded in `dbo.PipelineRunLog` with:
-
-```text
-RunStatus = Succeeded
-EnvironmentName = Test
-ErrorMessage = NULL
-```
-
-All 11 post-refresh quality checks were recorded as:
-
-```text
-Passed
-```
+The final Test pipeline execution completed with all activities succeeding (`Ingest Northwind to Staging`, `Promote Staging to Active Layer`, `Refresh Analytical Model`, `Validate Data Quality`, `Log Pipeline Success`), recorded in `dbo.PipelineRunLog` as `RunStatus = Succeeded`, `EnvironmentName = Test`, `ErrorMessage = NULL`, and all 11 logged quality checks `Passed`.
 
 ## CI/CD
 
-The project uses two complementary lifecycle-management mechanisms.
-
-### GitHub integration
-
-The following Microsoft Fabric item definitions are versioned:
-
-```text
-Notebook_1
-NorthwindWarehouse
-pl_northwind_full_load
-vl_northwind_config
-```
-
-The Warehouse is stored as a SQL project, including:
-
-- schemas;
-- tables;
-- stored procedures;
-- project configuration.
-
-The hardened analytical refresh procedure was committed with:
-
-```text
-2c66f97
-Fix freight allocation and strengthen warehouse validation
-```
-
-### Deployment Pipeline
-
-The implemented deployment path is:
-
-```text
-Development → Test
-```
-
-Only reviewed items should be selected for deployment.
-
-Notebook target Warehouse configurations, Warehouse procedure connections, Variable Library values, and other environment-specific settings must be verified before executing a deployed pipeline.
+- **Automated Continuous Integration (`.github/workflows/ci.yml`):** Triggers on every `push`, installs `requirements-dev.txt`, and executes **`Pytest`** (`tests/`) plus **`Ruff`** (`pyproject.toml`) to prevent regressions before promotion.
+- **GitHub Integration:** Versions `Notebook_1`, `NorthwindWarehouse` (`.sqlproj`, schemas, tables, stored procedures), `pl_northwind_full_load`, and `vl_northwind_config` (including hardened refresh commit `2c66f97`).
+- **Deployment Pipeline (`Development -> Test`):** Manual promotion gate after green CI on `main`; Notebook target Warehouses, procedure connections, and Variable Library value sets must be verified per environment before running.
 
 ## Security and Operational Practices
 
-- Anonymous authentication is used only for the public Northwind OData demonstration endpoint.
-- No credentials, access tokens, or private connection strings are stored in the repository.
-- GitHub access uses a repository-restricted authentication mechanism.
-- Development and Test contain separate Warehouse items.
-- Workspace access is limited to the project administrator.
-- No unnecessary workspace users or groups were identified during validation.
-- Environment configuration is centralized in Fabric Variable Library.
-- Successful and failed executions are stored in operational log tables.
-- Failure branches record error information before pipeline termination.
-- Notebook target connections and stored-procedure connections are verified before deployed pipelines are executed.
-- Production is not currently provisioned.
-- Trial capacity consumption is limited through a lightweight public dataset and a single daily Development schedule.
+- Anonymous auth is used solely for the public Northwind OData endpoint; no credentials, tokens, or private connection strings are stored in Git.
+- Development and Test use isolated Warehouse items with workspace access restricted to the project administrator.
+- Environment configuration is centralized in `vl_northwind_config`, and operational runs (including historical failures) are logged in `dbo.PipelineRunLog`.
 
 ## Reproduction Guide
 
-### Prerequisites
-
-- access to Microsoft Fabric capacity;
-- permission to create and manage a Warehouse;
-- permission to create Fabric Notebook and Data Factory Pipeline items;
-- permission to create a Variable Library;
-- access to Fabric Git integration;
-- access to Fabric Deployment Pipelines;
-- access to the public Northwind OData endpoint;
-- appropriate Development and Test workspace permissions.
-
-### Recommended order
-
-1. Create or assign the Development workspace.
-2. Connect the Development workspace to this GitHub repository.
-3. Synchronize the supported Microsoft Fabric item definitions.
-4. Verify the `NorthwindWarehouse` SQL project (including `dbo.stg_*` staging tables and `dbo.usp_promote_northwind_staging`).
-5. Verify `Notebook_1` target Warehouse configuration for staging writes.
-6. Verify all stored-procedure and Notebook activity connections in `pl_northwind_full_load`.
-7. Confirm the Default Variable Library value set is active in Development.
-8. Confirm access to the public Northwind OData endpoint.
-9. Run the complete Development pipeline once.
-10. Verify source row counts and source-key controls.
-11. Verify dimensional row counts and relationships.
-12. Verify the 11 post-refresh data-quality checks.
-13. Verify the `PipelineRunLog` success entry.
-14. Verify gross sales, net sales, quantity, and freight reconciliation.
-15. Configure scheduling and failure notifications.
-16. Create or assign the Test workspace.
-17. Configure the Test Variable Library value set.
-18. Compare Development and Test through the Deployment Pipeline.
-19. Review selected Warehouse schema changes before deployment.
-20. Deploy only the reviewed items.
-21. Verify environment-specific Notebook targets, Warehouse connections, and procedure connections.
-22. Run the complete Test pipeline.
-23. Verify the final Test monitoring and quality records.
-
-Do not store credentials, tokens, tenant identifiers, private connection information, or diagnostic logs in the repository.
+1. Provision the Development workspace, connect to GitHub (`main`), and synchronize the four Fabric item folders.
+2. Verify `NorthwindWarehouse` (`dbo.stg_*` and `dbo.usp_promote_northwind_staging`), `Notebook_1` staging target, `pl_northwind_full_load` connections, and the `Development` Variable Library set.
+3. Run the Development pipeline and verify source counts, key/RI controls, 11 logged DQ checks, `PipelineRunLog`, and sales/freight reconciliation.
+4. Configure scheduling and notifications.
+5. Provision the Test workspace, activate the `Test` Variable Library set, confirm green GitHub Actions CI (`Pytest` + `Ruff`) on `main`, and promote reviewed items via `Northwind Orchestration Deployment`.
+6. Re-verify environment-specific Notebook/procedure connections in Test, run the Test pipeline, and confirm `PipelineRunLog` and `DataQualityRunLog`.
 
 ## Known Limitations
 
-- The solution uses full-load ingestion with staging and atomic promotion rather than incremental CDC.
-- Northwind is a static public demonstration dataset.
-- Expected dimension counts are specific to the validated Northwind snapshot.
-- Warehouse deployment through Fabric Deployment Pipelines includes preview functionality.
-- Some Warehouse column changes cannot be applied through generated `ALTER COLUMN` operations.
-- Existing target schema drift may require a controlled migration before deployment.
-- Notebook target connections and stored-procedure connections require environment-specific verification.
-- Production is not currently implemented.
-- Microsoft Fabric Trial resources expire unless the workspaces are assigned to eligible capacity.
-- Historical test failures remain in operational logs by design.
-- The project uses recreated Type 1 dimensions and does not implement Slowly Changing Dimension Type 2 history.
-- No Power BI report or Fabric App is included because the project focuses on ingestion, orchestration, Warehouse engineering, data quality, monitoring, and CI/CD.
+- **Full-load strategy:** Uses staging plus truncate-and-reload transactional promotion rather than incremental CDC (Northwind is a static demonstration dataset).
+- **Arbitrary product/category freight attribution:** Allocating order freight to the lowest `ProductID` line guarantees accurate `SUM(OrderFreight)` at the order and overall totals (`64,942.69`), but slicing freight by product or category reflects an arbitrary tie-breaker rather than a weight- or revenue-proportional allocation.
+- **Static row-count expectations:** 8 of the 11 logged DQ checks assert fixed dimension/fact row counts tied to the validated Northwind snapshot.
+- **Preview Warehouse deployment:** Schema comparison and `ALTER COLUMN` generation in Deployment Pipelines use preview functionality; target schema drift can require manual migration before deployment.
+- **Environment-specific bindings:** Notebook target Warehouses and stored-procedure connections require manual verification after deployment.
+- **Scope exclusions:** Production is not provisioned, dimensions are Type 1 (no SCD Type 2 history), and no Power BI report/Fabric App is included.
+- **Trial capacity:** Fabric Trial workspaces expire unless assigned to eligible capacity; historical test failures remain in `PipelineRunLog` by design.
 
 ## Repository Structure
 
 ```text
 fabric-northwind-orchestration/
-├── NorthwindWarehouse.Warehouse/
-│   ├── analytics/
-│   │   ├── StoredProcedures/
-│   │   └── Tables/
-│   ├── dbo/
-│   │   ├── StoredProcedures/
-│   │   └── Tables/
-│   └── NorthwindWarehouse.sqlproj
-├── Notebook_1.Notebook/
-├── pl_northwind_full_load.DataPipeline/
-├── vl_northwind_config.VariableLibrary/
-├── deployment-pipeline.png
-├── workspace-overview.png
-├── LICENSE
-└── README.md
+|-- .github/
+|   +-- workflows/
+|       +-- ci.yml
+|-- NorthwindWarehouse.Warehouse/
+|   |-- analytics/
+|   |   |-- StoredProcedures/
+|   |   +-- Tables/
+|   |-- dbo/
+|   |   |-- StoredProcedures/
+|   |   +-- Tables/
+|   +-- NorthwindWarehouse.sqlproj
+|-- Notebook_1.Notebook/
+|-- pl_northwind_full_load.DataPipeline/
+|-- vl_northwind_config.VariableLibrary/
+|-- tests/
+|-- deployment-pipeline.png
+|-- workspace-overview.png
+|-- LICENSE
+|-- README.md
+|-- pyproject.toml
++-- requirements-dev.txt
 ```
-
-The four supported Microsoft Fabric item folders are synchronized from the Development workspace through Fabric Git integration.
-
-The repository also contains:
-
-- an MIT License;
-- Development workspace evidence;
-- Task Flow evidence;
-- Development-to-Test deployment evidence.
 
 ## Key Skills Demonstrated
 
-- Microsoft Fabric Data Factory
-- Python & PySpark (Data Ingestion)
-- Staging & Atomic Swap architecture patterns
-- Advanced T-SQL transactions
-- Microsoft Fabric Warehouse
-- Data Factory Pipelines
-- T-SQL stored procedures
-- transactional analytical refresh
-- dimensional modeling
-- continuous date-dimension generation
-- fact-table grain control
-- deterministic freight allocation
-- source-to-fact reconciliation
-- referential-integrity validation
-- automated data-quality controls
-- operational pipeline monitoring
-- explicit failure handling
-- scheduling and notifications
-- Fabric Variable Library
-- Fabric Task Flow
-- GitHub source control
-- SQL project versioning
-- Fabric Deployment Pipelines
-- Development and Test environment management
-- schema-drift diagnosis and remediation
-- technical documentation and reproducibility
-
-## Project Screenshots
-
-### Workspace and Task Flow
-
-The Development workspace contains the synchronized Notebook, Warehouse, Pipeline, and Variable Library items.
-
-The Task Flow documents the logical dependency chain from environment configuration through orchestration and ingestion to storage.
-
-![Microsoft Fabric workspace and Northwind Orchestration Task Flow](workspace-overview.png)
-
-### Deployment Pipeline
-
-The Deployment Pipeline promotes reviewed changes from Development to Test.
-
-![Microsoft Fabric Northwind Orchestration Deployment Pipeline](deployment-pipeline.png)
-
-## Release
-
-The initial validated portfolio version was published as:
-
-```text
-v1.0.0
-```
-
-The hardened implementation introduces:
-
-- PySpark OData ingestion into Warehouse staging tables;
-- atomic T-SQL staging-to-active promotion;
-- a continuous date dimension;
-- extended relationship and business-rule controls;
-- source-to-fact reconciliation;
-- deterministic order-freight allocation;
-- freight reconciliation;
-- validated Development-to-Test Warehouse deployment.
-
-A new Semantic Versioning release should be created after the hardened repository state and final documentation are committed and verified.
+- Microsoft Fabric Data Factory, Warehouse, PySpark Notebooks, Variable Library, Task Flow
+- Staging & Transactional Promotion (truncate-and-reload in a single T-SQL transaction)
+- Dimensional modeling, continuous `DimDate`, fact grain control, deterministic freight allocation
+- Source-to-fact reconciliation, in-transaction RI/key validation, logged DQ controls, operational monitoring
+- CI/CD with GitHub Actions (`Pytest`, `Ruff`, `pyproject.toml`), SQL project versioning, Fabric Deployment Pipelines (`Dev -> Test`), schema-drift remediation
 
 ## License
 
